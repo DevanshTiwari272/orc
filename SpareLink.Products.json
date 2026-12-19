@@ -1,0 +1,197 @@
+[{
+  "_id": {
+    "$oid": "6b23dd710ae0327c014c3a4e"
+  },
+  "code": "BLT-001",
+  "name": "Bolt M6 x 30",
+  "category": "bolt",
+  "size": "M6",
+  "lengthMm": 30
+},
+{
+  "_id": {
+    "$oid": "6b23dd710ae0327c014c3a4f"
+  },
+  "code": "BLT-002",
+  "name": "Bolt M8 x 40",
+  "category": "bolt",
+  "size": "M8",
+  "lengthMm": 40,
+  "aliases": [
+    "8mm bolt"
+  ]
+},
+{
+  "_id": {
+    "$oid": "6b23dd710ae0327c014c3a50"
+  },
+  "code": "BLT-003",
+  "name": "Bolt M10 x 50",
+  "category": "bolt",
+  "size": "M10",
+  "lengthMm": 50
+},
+{
+  "_id": {
+    "$oid": "6b23dd710ae0327c014c3a51"
+  },
+  "code": "BLT-004",
+  "name": "Bolt M12 x 60",
+  "category": "bolt",
+  "size": "M12",
+  "lengthMm": 60
+},
+{
+  "_id": {
+    "$oid": "6b23dd710ae0327c014c3a52"
+  },
+  "code": "NUT-001",
+  "name": "Hex nut M6",
+  "category": "nut",
+  "size": "M6"
+},
+{
+  "_id": {
+    "$oid": "6b23dd710ae0327c014c3a53"
+  },
+  "code": "NUT-002",
+  "name": "Hex nut M8",
+  "category": "nut",
+  "size": "M8",
+  "aliases": [
+    "8mm nut"
+  ]
+},
+{
+  "_id": {
+    "$oid": "6b23dd710ae0327c014c3a54"
+  },
+  "code": "NUT-003",
+  "name": "Hex nut M10",
+  "category": "nut",
+  "size": "M10"
+},
+{
+  "_id": {
+    "$oid": "6b23dd710ae0327c014c3a55"
+  },
+  "code": "SCR-001",
+  "name": "Screw M3 x 10",
+  "category": "screw",
+  "size": "M3",
+  "lengthMm": 10
+},
+{
+  "_id": {
+    "$oid": "6b23dd710ae0327c014c3a56"
+  },
+  "code": "SCR-002",
+  "name": "Screw M4 x 20",
+  "category": "screw",
+  "size": "M4",
+  "lengthMm": 20
+},
+{
+  "_id": {
+    "$oid": "6b23dd710ae0327c014c3a57"
+  },
+  "code": "SCR-003",
+  "name": "Screw M5 x 25",
+  "category": "screw",
+  "size": "M5",
+  "lengthMm": 25
+},
+{
+  "_id": {
+    "$oid": "6b23dd710ae0327c014c3a58"
+  },
+  "code": "SCR-004",
+  "name": "Screw M6 x 25",
+  "category": "screw",
+  "size": "M6",
+  "lengthMm": 25
+},
+{
+  "_id": {
+    "$oid": "6b23dd710ae0327c014c3a59"
+  },
+  "code": "WSH-001",
+  "name": "Flat washer M6",
+  "category": "washer",
+  "size": "M6"
+},
+{
+  "_id": {
+    "$oid": "6b23dd710ae0327c014c3a5a"
+  },
+  "code": "WSH-002",
+  "name": "Flat washer M8",
+  "category": "washer",
+  "size": "M8",
+  "aliases": [
+    "8mm washer"
+  ]
+},
+{
+  "_id": {
+    "$oid": "6b23dd710ae0327c014c3a5b"
+  },
+  "code": "WSH-003",
+  "name": "Flat washer M10",
+  "category": "washer",
+  "size": "M10"
+},
+{
+  "_id": {
+    "$oid": "6b23dd710ae0327c014c3a5c"
+  },
+  "code": "BRG-001",
+  "name": "Ball bearing 6000",
+  "category": "bearing",
+  "size": "6000"
+},
+{
+  "_id": {
+    "$oid": "6b23dd710ae0327c014c3a5d"
+  },
+  "code": "BRG-002",
+  "name": "Ball bearing 6204",
+  "category": "bearing",
+  "size": "6204"
+},
+{
+  "_id": {
+    "$oid": "6b23dd710ae0327c014c3a5e"
+  },
+  "code": "BRG-003",
+  "name": "Ball bearing 6205",
+  "category": "bearing",
+  "size": "6205"
+},
+{
+  "_id": {
+    "$oid": "6b23dd710ae0327c014c3a5f"
+  },
+  "code": "BEL-001",
+  "name": "V-belt A30",
+  "category": "belt",
+  "size": "A30"
+},
+{
+  "_id": {
+    "$oid": "6b23dd710ae0327c014c3a60"
+  },
+  "code": "BEL-002",
+  "name": "V-belt A36",
+  "category": "belt",
+  "size": "A36"
+},
+{
+  "_id": {
+    "$oid": "6b23dd710ae0327c014c3a61"
+  },
+  "code": "BEL-003",
+  "name": "V-belt B42",
+  "category": "belt",
+  "size": "B42"
+}]

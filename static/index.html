@@ -1,0 +1,367 @@
+<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SpareLink</title>
+<style>
+body{font:16px system-ui;max-width:68rem;margin:auto;padding:1rem;line-height:1.4}
+input,select,button{font:inherit;padding:.45rem;margin:.2rem}
+.row{border-bottom:1px solid #ccc;padding:.65rem 0}
+.row.crossed{opacity:.68;background:#f8f4f4;padding-left:.4rem}
+.doubt{background:#ffe9a8;color:#000;border:1px solid #d49b00}
+.note{display:block;color:#555;font-size:.85rem;margin:.2rem 0}
+.err{color:#a40000;font-weight:500}.ok{color:#0b5d1e}.warn{color:#8a5300}
+.badge{display:inline-block;font-size:.78rem;padding:.15rem .45rem;border-radius:4px;margin-right:.35rem;font-weight:600}
+.b-exact{background:#daf5e0;color:#0b5d1e}.b-possible,.b-ambiguous{background:#fff0c2;color:#7a4b00}
+.b-unmatched{background:#eee;color:#444}.b-cross{background:#ffd6d6;color:#900}.b-seq{background:#e6eef8;color:#123c69}
+.upload-bar{display:flex;flex-wrap:wrap;gap:.5rem;align-items:center;margin-bottom:.5rem}
+.cam-box{border:1px solid #bbb;border-radius:6px;padding:.75rem;margin:.6rem 0;background:#fafafa}
+.cam-box video,.cam-box img{max-width:100%;max-height:360px;border-radius:4px;display:block;margin:.5rem 0;background:#111}
+.orig-wrap{margin:.5rem 0;display:flex;flex-wrap:wrap;gap:1rem;align-items:flex-start}
+.orig-wrap img,.orig-wrap canvas{max-width:260px;max-height:220px;border:1px solid #ccc;border-radius:4px}
+.tips{font-size:.85rem;color:#444;margin:.25rem 0;padding-left:1.2rem}
+[hidden]{display:none !important}
+</style>
+<h1>SpareLink</h1><p id="msg" role="status"></p>
+<div id="auth">
+  <input id="email" type="email" placeholder="Email">
+  <input id="pw" type="password" placeholder="Password (8+ characters)">
+  <button onclick="sign('login')">Sign in</button>
+  <button onclick="sign('register')">Create account</button>
+</div>
+<div id="app" hidden>
+  <h2>Add from a photo or vendor note</h2>
+  <div class="upload-bar">
+    <label><strong>Browse File:</strong>
+      <input id="photo" type="file" accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp" onchange="onBrowseSelect()">
+    </label>
+    <button id="readBtn" type="button" onclick="extract()">Read photo</button>
+    <button id="cameraBtn" type="button" onclick="openCamera()">Use Phone Camera</button>
+    <label style="font-size:.9rem">Mobile fallback:
+      <input id="cameraFallback" type="file" accept="image/*" capture="environment" onchange="onFallbackSelect()">
+    </label>
+  </div>
+  <div id="cameraBox" class="cam-box" hidden>
+    <strong>Phone Camera (Rear camera preferred)</strong>
+    <ul class="tips">
+      <li>Keep the camera steady, in focus, and ensure handwritten notes or part numbers are visible.</li>
+      <li>Use good lighting, avoid flash glare/reflections, and move closer for small markings.</li>
+    </ul>
+    <p id="camStatus" class="note"></p>
+    <video id="camVideo" autoplay playsinline muted hidden></video>
+    <img id="camPreview" alt="Captured spare-part preview" hidden>
+    <div>
+      <button id="captureBtn" type="button" onclick="capturePhoto()" hidden>Capture Photo</button>
+      <button id="retakeBtn" type="button" onclick="retakePhoto()" hidden>Retake</button>
+      <button id="usePhotoBtn" type="button" onclick="useCapturedPhoto()" hidden>Use Photo</button>
+      <button id="cancelCamBtn" type="button" onclick="closeCamera()">Cancel</button>
+    </div>
+  </div>
+  <div id="origWrap" class="orig-wrap" hidden>
+    <div><small class="note">Original uploaded image:</small><img id="origPhotoImg" alt="Uploaded photo"></div>
+    <div id="regionWrap" hidden><small class="note">Selected region:</small><canvas id="regionCanvas"></canvas></div>
+  </div>
+  <p id="docMeta" class="note" hidden></p>
+  <div id="review"></div>
+  <button type="button" onclick="addManual()">Add item manually</button>
+  <button id="confirm" type="button" hidden onclick="save()">Confirm and update inventory</button>
+  <h2>Inventory</h2>
+  <div id="stock"></div>
+</div>
+<script>
+const $=id=>document.getElementById(id);
+let token="",camStream=null,capturedBlob=null,lastOrigUrl=null;
+const ALLOWED_EXT=/\.(jpe?g|png|webp)$/i;
+const say=(t,kind="")=>{const m=$("msg");m.textContent=t;m.className=kind};
+
+async function api(url,method="GET",body){
+  const headers={Authorization:"Bearer "+token};
+  if(body&&!(body instanceof FormData)){headers["Content-Type"]="application/json";body=JSON.stringify(body)}
+  let r;
+  try{r=await fetch(url,{method,headers,body})}
+  catch{throw Error("Cannot reach SpareLink server. Make sure Uvicorn is running.")}
+  const responseText=await r.text();
+  let data={};
+  if(responseText){
+    try{data=JSON.parse(responseText)}
+    catch{throw Error("Server returned a non-JSON response (HTTP "+r.status+"): "+responseText.slice(0,250))}
+  }
+  if(!r.ok){
+    const detail=data.detail;
+    const message=typeof detail==="string"?detail:
+      Array.isArray(detail)?detail.map(x=>x.msg||JSON.stringify(x)).join("; "):
+      "Request failed (HTTP "+r.status+").";
+    const error=Error(message);error.detail=detail;throw error;
+  }
+  return data;
+}
+
+const run=f=>async(...a)=>{say("");try{await f(...a)}catch(e){say(e.message,"err")}};
+const sign=run(async path=>{
+  token=(await api("/"+path,"POST",{email:$("email").value,password:$("pw").value})).token;
+  $("auth").hidden=true;$("app").hidden=false;await load();
+});
+function el(tag,props,parent){const n=Object.assign(document.createElement(tag),props);parent.append(n);return n}
+
+function stopCameraTracks(){
+  if(camStream){
+    for(const t of camStream.getTracks())t.stop();
+    camStream=null;
+  }
+  $("camVideo").srcObject=null;
+}
+
+function closeCamera(){
+  stopCameraTracks();
+  capturedBlob=null;
+  $("camVideo").hidden=true;$("camPreview").hidden=true;
+  $("captureBtn").hidden=true;$("retakeBtn").hidden=true;$("usePhotoBtn").hidden=true;
+  $("camStatus").textContent="";
+  $("cameraBox").hidden=true;
+}
+
+function onBrowseSelect(){
+  if(!$("cameraBox").hidden)closeCamera();
+}
+
+async function openCamera(){
+  say("");
+  $("cameraBox").hidden=false;
+  $("camPreview").hidden=true;$("retakeBtn").hidden=true;$("usePhotoBtn").hidden=true;
+  capturedBlob=null;
+  if(!window.isSecureContext && !["localhost","127.0.0.1"].includes(location.hostname)){
+    $("camStatus").textContent="Live camera requires HTTPS on mobile local-IP connections. Use HTTPS or the Mobile fallback picker above.";
+    return;
+  }
+  if(!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia){
+    $("camStatus").textContent="Live camera API not supported in this browser. Use the Mobile fallback camera input above.";
+    return;
+  }
+  try{
+    stopCameraTracks();
+    camStream=await navigator.mediaDevices.getUserMedia({
+      video:{facingMode:{ideal:"environment"},width:{ideal:1600},height:{ideal:1200}},
+      audio:false
+    });
+    const vid=$("camVideo");
+    vid.srcObject=camStream;vid.hidden=false;
+    await vid.play().catch(()=>{});
+    $("captureBtn").hidden=false;
+    $("camStatus").textContent="Camera ready. Align part, label, or notebook page and tap Capture Photo.";
+  }catch(err){
+    stopCameraTracks();
+    const reason=err && err.name==="NotAllowedError"
+      ? "Camera permission denied. Allow camera access in browser settings or use Browse / Mobile fallback."
+      : "Camera unavailable ("+(err?.message||"error")+"). Use Browse File or Mobile fallback.";
+    $("camStatus").textContent=reason;
+    say(reason,"err");
+  }
+}
+
+function assessCanvasQuality(ctx,w,h){
+  const warnings=[];
+  if(Math.min(w,h)<300)warnings.push("Low resolution capture — move closer.");
+  const step=Math.max(1,Math.floor((w*h)/25000));
+  const data=ctx.getImageData(0,0,w,h).data;
+  let sum=0,count=0,bright=0;
+  for(let i=0;i<data.length;i+=4*step){
+    const lum=0.299*data[i]+0.587*data[i+1]+0.114*data[i+2];
+    sum+=lum;if(lum>245)bright++;count++;
+  }
+  const avg=sum/Math.max(count,1);
+  if(avg<50)warnings.push("Photo looks very dark — turn on more light.");
+  if(bright/Math.max(count,1)>0.82 && avg>230)warnings.push("Photo may have glare/overexposure.");
+  return warnings;
+}
+
+function capturePhoto(){
+  const vid=$("camVideo");
+  const w=vid.videoWidth||1280,h=vid.videoHeight||720;
+  const canvas=document.createElement("canvas");
+  canvas.width=w;canvas.height=h;
+  const ctx=canvas.getContext("2d");
+  ctx.drawImage(vid,0,0,w,h);
+  const qWarn=assessCanvasQuality(ctx,w,h);
+  canvas.toBlob(blob=>{
+    if(!blob){say("Failed to capture photo.","err");return}
+    capturedBlob=blob;
+    $("camPreview").src=URL.createObjectURL(blob);
+    $("camPreview").hidden=false;
+    vid.hidden=true;$("captureBtn").hidden=true;
+    $("retakeBtn").hidden=false;$("usePhotoBtn").hidden=false;
+    stopCameraTracks();
+    $("camStatus").textContent=qWarn.length
+      ? "Quality notice: "+qWarn.join(" ")+" You can Retake or Use Photo anyway."
+      : "Photo captured ("+w+"x"+h+"). Tap Use Photo to read it or Retake.";
+  },"image/jpeg",0.92);
+}
+
+async function retakePhoto(){await openCamera()}
+
+const useCapturedPhoto=run(async()=>{
+  if(!capturedBlob)return say("Capture a photo first.","err");
+  const file=new File([capturedBlob],"camera_capture.jpg",{type:"image/jpeg"});
+  closeCamera();
+  await submitImageFile(file);
+});
+
+const onFallbackSelect=run(async()=>{
+  const file=$("cameraFallback").files[0];
+  if(!file)return;
+  closeCamera();
+  await submitImageFile(file);
+});
+
+const extract=run(async()=>{
+  const file=$("photo").files[0];
+  if(!file)return say("Choose a JPG, JPEG, PNG, or WebP photo first.","err");
+  if(!ALLOWED_EXT.test(file.name||"") && !["image/jpeg","image/png","image/webp"].includes(file.type)){
+    return say("Unsupported file type. Choose a JPG, JPEG, PNG, or WebP image.","err");
+  }
+  await submitImageFile(file);
+});
+
+function showRegionCrop(bbox){
+  const img=$("origPhotoImg");
+  if(!bbox || bbox.length!==4 || !img.naturalWidth)return;
+  const [bx,by,bw,bh]=bbox;
+  const sx=Math.max(0,(bx/1000)*img.naturalWidth-12);
+  const sy=Math.max(0,(by/1000)*img.naturalHeight-12);
+  const sw=Math.min(img.naturalWidth-sx,(bw/1000)*img.naturalWidth+24);
+  const sh=Math.min(img.naturalHeight-sy,(bh/1000)*img.naturalHeight+24);
+  const c=$("regionCanvas");
+  c.width=Math.max(120,Math.round(sw));c.height=Math.max(60,Math.round(sh));
+  c.getContext("2d").drawImage(img,sx,sy,sw,sh,0,0,c.width,c.height);
+  $("regionWrap").hidden=false;
+}
+
+async function submitImageFile(file){
+  $("review").textContent="";$("confirm").hidden=true;$("regionWrap").hidden=true;$("docMeta").hidden=true;
+  if(lastOrigUrl)URL.revokeObjectURL(lastOrigUrl);
+  lastOrigUrl=URL.createObjectURL(file);
+  $("origPhotoImg").src=lastOrigUrl;$("origWrap").hidden=false;
+  const btn=$("readBtn");btn.disabled=true;btn.textContent="Reading…";
+  say("Processing photo (preprocessing, OCR, multimodal AI & catalog matching)…");
+  try{
+    const form=new FormData();form.append("file",file);
+    const result=await api("/extract","POST",form);
+    if(!result.items || result.items.length===0){say("No spare parts were detected. Try a clearer photo.","err");return}
+    if(result.document_type){
+      const langs=(result.detected_languages||[]).join(", ")||"en";
+      $("docMeta").textContent=`Document: ${result.document_type} · Languages: ${langs} · Reading direction: ${(result.reading_direction||"ltr").toUpperCase()} · Source: ${result.verification?.source||"local"}`;
+      $("docMeta").hidden=false;
+    }
+    for(const item of result.items)renderReviewRow(item);
+    $("confirm").hidden=false;
+    const hasDoubt=result.items.some(i=>(i.uncertain||[]).length>0 || i.catalog_status==="ambiguous" || i.crossed_out);
+    const qNote=(result.quality_warnings||[]).length ? " ("+result.quality_warnings.join(" ")+")" : "";
+    say((hasDoubt?"Check the highlighted fields before confirming.":"Verified details extracted. Review and confirm to save.")+qNote,hasDoubt?"warn":"ok");
+  }finally{btn.disabled=false;btn.textContent="Read photo"}
+}
+
+function renderReviewRow(item){
+  const row=el("div",{className:"row"+(item.crossed_out?" crossed":"")},$("review"));
+  if(item.sequence)el("span",{className:"badge b-seq",textContent:"#"+item.sequence},row);
+  if(item.crossed_out)el("span",{className:"badge b-cross",textContent:"Crossed out"},row);
+  const badgeMap={
+    exact:["b-exact","Verified catalog match"],
+    possible:["b-possible","Possible catalog match"],
+    ambiguous:["b-ambiguous","Multiple catalog candidates"],
+    unmatched:["b-unmatched","UNMATCHED"],
+  };
+  const [bCls,bLabel]=badgeMap[item.catalog_status||"unmatched"]||badgeMap.unmatched;
+  el("span",{className:"badge "+bCls,textContent:bLabel+(item.catalog_code?" ("+item.catalog_code+")":"")},row);
+  const conf=item.confidence!==undefined && item.confidence!==null?` (${item.confidence}% conf.)`:"";
+  const origTxt=item.original_text||item.raw_text||"";
+  el("small",{textContent:`Original [${item.language||"en"}]: ${origTxt}`+(item.corrected_text?" → Corrected: "+item.corrected_text:"")+(item.suggestion?" · Did you mean "+item.suggestion+"?":"")+conf},row);
+  if(item.source_region){
+    el("button",{type:"button",textContent:"View region",onclick:()=>showRegionCrop(item.source_region)},row);
+  }
+  el("br",{},row);
+  if(item.crossed_out){
+    const chk=el("input",{type:"checkbox",name:"_keep_crossed",checked:false,onchange:()=>{row.classList.toggle("crossed",!chk.checked)}},row);
+    el("small",{textContent:"Include crossed-out entry "},row);
+  }
+  const reasons=item.uncertain_reasons||{};
+  const inputs={};
+  for(const f of ["name","brand","part_number","quantity"]){
+    inputs[f]=el("input",{name:f,placeholder:f.replaceAll("_"," "),value:item[f]??"",type:f==="quantity"?"number":"text",
+      min:f==="quantity"?0:undefined,required:f!=="brand",title:reasons[f]||"",
+      className:(item.uncertain||[]).includes(f)?"doubt":""},row);
+  }
+  for(const h of ["catalog_code","category","size","length_mm"]){
+    inputs[h]=el("input",{name:h,type:"hidden",value:item[h]??""},row);
+  }
+  const cands=item.candidates||item.alternatives||[];
+  if(Array.isArray(cands) && cands.length>1){
+    const sel=el("select",{title:"Select matching catalog entry"},row);
+    el("option",{value:"",textContent:"Choose catalog match ("+cands.length+")…"},sel);
+    for(const c of cands){
+      el("option",{value:c.catalog_code,textContent:`${c.catalog_code} — ${c.name}`},sel);
+    }
+    sel.onchange=()=>{
+      const chosen=cands.find(c=>c.catalog_code===sel.value);
+      if(!chosen)return;
+      inputs.name.value=chosen.name;inputs.name.classList.remove("doubt");
+      inputs.catalog_code.value=chosen.catalog_code;
+      inputs.category.value=chosen.category||"";
+      inputs.size.value=chosen.size||"";
+      inputs.length_mm.value=chosen.length_mm??"";
+      if(!inputs.part_number.value.trim())inputs.part_number.value=chosen.size||chosen.catalog_code;
+    };
+  }
+  el("button",{type:"button",textContent:"Remove",onclick:()=>row.remove()},row);
+  const meta=[];
+  if(item.transliteration)meta.push("Transliteration: "+item.transliteration);
+  if(item.category)meta.push("Category: "+item.category);
+  if(item.size)meta.push("Size: "+item.size);
+  if(item.length_mm)meta.push("Length: "+item.length_mm+"mm");
+  if((item.uncertain||[]).length>0)meta.push("Check highlighted: "+item.uncertain.join(", "));
+  if(item.ai_note)meta.push("AI: "+item.ai_note);
+  if(meta.length>0)el("small",{className:"note",textContent:meta.join(" · ")},row);
+}
+
+function addManual(){
+  const row=el("div",{className:"row"},$("review"));
+  for(const f of ["name","brand","part_number","quantity"])
+    el("input",{name:f,placeholder:f.replaceAll("_"," "),type:f==="quantity"?"number":"text",
+      min:f==="quantity"?0:undefined,required:f!=="brand"},row);
+  el("button",{type:"button",textContent:"Remove",onclick:()=>row.remove()},row);
+  $("confirm").hidden=false;
+  say("Enter the item details, then confirm.");
+}
+
+const save=run(async()=>{
+  const allRows=[...$("review").children];
+  const rows=allRows.filter(r=>{
+    const chk=r.querySelector("input[name='_keep_crossed']");
+    return !chk || chk.checked;
+  });
+  if(rows.length===0)return say("No active items to save. Read a photo or uncheck crossed-out skips.","err");
+  const items=rows.map(r=>{
+    const obj=Object.fromEntries([...r.querySelectorAll("input,select")].filter(i=>i.name && !i.name.startsWith("_")).map(i=>[i.name,i.value]));
+    if(obj.length_mm==="")delete obj.length_mm;
+    return obj;
+  });
+  if(items.some(i=>!i.name?.trim() || !i.part_number?.trim()))return say("Enter a part name and part number for every active item.","err");
+  if(items.some(i=>i.quantity===""))return say("Enter a quantity for every active item.","err");
+  try{await api("/inventory","POST",{confirmed:true,items})}
+  catch(e){if(!Array.isArray(e.detail)||e.detail[0]?.current_quantity===undefined)throw e;
+    for(const c of e.detail){const r=rows[c.index];if(r.querySelector("select[name='on_existing']"))continue;
+      const s=el("select",{name:"on_existing"},r);
+      for(const [v,t] of [["","Duplicate or already stocked ("+c.current_quantity+"): choose"],["add","Add to it"],["replace","Replace it"]])el("option",{value:v,textContent:t},s)}
+    return say("Nothing saved. Choose what to do with items you already stock.","err")}
+  $("review").textContent="";$("confirm").hidden=true;await load();say("Inventory updated.","ok");
+});
+
+async function load(){
+  $("stock").textContent="";
+  for(const i of await api("/inventory")){
+    const cat=i.catalog_code?` [${i.catalog_code}]`:"";
+    const r=el("div",{className:"row",textContent:`${i.brand} ${i.part_number} ${i.name}${cat} (unverified) `},$("stock"));
+    const q=el("input",{type:"number",min:0,value:i.quantity},r);
+    el("button",{textContent:"Update",onclick:run(async()=>{if(q.value==="")return say("Enter a quantity.","err");
+      if(confirm("Change quantity to "+q.value+"?")){await api("/inventory/"+i.id,"PATCH",{quantity:q.value});await load()}})},r);
+    el("button",{textContent:"Delete",onclick:run(async()=>{if(confirm("Delete this listing?")){await api("/inventory/"+i.id,"DELETE");await load()}})},r);
+  }
+}
+
+window.addEventListener("pagehide",stopCameraTracks);
+document.addEventListener("visibilitychange",()=>{if(document.hidden && camStream)stopCameraTracks()});
+</script>
