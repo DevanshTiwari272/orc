@@ -1,4 +1,4 @@
-"""Configuration loader for SpareLink (.env, Tesseract, NVIDIA NIM, Gemini AI, and Cloud Vision)."""
+"""Configuration loader for SpareLink (.env, optional Tesseract, NVIDIA NIM, Gemini AI, and Cloud Vision)."""
 
 import os
 import shutil

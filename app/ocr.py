@@ -8,6 +8,7 @@ Tesseract PSM modes.
 
 from dataclasses import dataclass, field
 import io
+import logging
 import math
 import re
 
@@ -17,6 +18,8 @@ import pytesseract
 from PIL import Image, ImageOps, UnidentifiedImageError
 
 from .config import find_tesseract_cmd
+
+logger = logging.getLogger("sparelink.ocr")
 
 SUPPORTED_FORMATS = {"JPEG", "PNG", "WEBP", "MPO"}
 MAX_BYTES = 10_000_000
@@ -592,8 +595,7 @@ def _merge_unique_lines(primary: list[OcrLine], extra: list[OcrLine]) -> list[Oc
 
 
 def extract_ocr_result(data: bytes, allow_empty: bool = False) -> OcrResult:
-    """Extract structured OCR lines using adaptive preprocessing and selective passes."""
-    _check_tesseract()
+    """Extract OCR locally when Tesseract exists; otherwise defer image reading to AI."""
     pil_img = load_image(data)
     orig_size = pil_img.size
     bgr = _pil_to_bgr(pil_img)
@@ -608,6 +610,26 @@ def extract_ocr_result(data: bytes, allow_empty: bool = False) -> OcrResult:
         )
 
     quality_warnings = assess_image_quality(bgr)
+
+    # Tesseract is an optional local OCR accelerator, not a deployment requirement.
+    # If its executable is missing, return an empty OCR result so the Gemini
+    # multimodal path in main.py can read the original image directly.
+    try:
+        _check_tesseract()
+    except UnreadableImage as exc:
+        message = str(exc).lower()
+        if allow_empty and ("tesseract" in message or "not installed" in message):
+            logger.warning(
+                "Tesseract executable unavailable; continuing with configured AI image OCR fallback."
+            )
+            quality_warnings.append(
+                "Local Tesseract OCR is unavailable; image text will be read by the configured AI provider."
+            )
+            return OcrResult(
+                [], 0.0, "ai_image_fallback_no_tesseract", 0,
+                has_visual_content, orig_size, quality_warnings, "unknown"
+            )
+        raise
 
     h, w = bgr.shape[:2]
     work = bgr
