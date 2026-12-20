@@ -8,6 +8,7 @@ Tesseract PSM modes.
 
 from dataclasses import dataclass, field
 import io
+import logging
 import math
 import re
 
@@ -18,6 +19,8 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 
 from .config import find_tesseract_cmd
 
+logger = logging.getLogger("sparelink")
+
 SUPPORTED_FORMATS = {"JPEG", "PNG", "WEBP", "MPO"}
 MAX_BYTES = 10_000_000
 MAX_PIXELS = 40_000_000
@@ -27,6 +30,11 @@ _CACHED_TESS_LANG: str | None = None
 
 class UnreadableImage(ValueError):
     """An image could not be processed or OCR could not read it."""
+
+
+class OcrEngineUnavailable(UnreadableImage):
+    """Tesseract is missing or crashed. The image itself may be fine, so AI/Cloud Vision can still read it."""
+
 
 
 @dataclass
@@ -78,12 +86,12 @@ def _check_tesseract() -> None:
     try:
         pytesseract.get_tesseract_version()
     except pytesseract.pytesseract.TesseractNotFoundError as exc:
-        raise UnreadableImage(
+        raise OcrEngineUnavailable(
             "Tesseract OCR is not installed or not on PATH. Install Tesseract, "
             "set TESSERACT_CMD in .env or add its folder to PATH, then restart."
         ) from exc
     except pytesseract.TesseractError as exc:
-        raise UnreadableImage(f"Tesseract could not start: {exc}") from exc
+        raise OcrEngineUnavailable(f"Tesseract could not start: {exc}") from exc
 
 
 def load_image(data: bytes) -> Image.Image:
@@ -344,11 +352,11 @@ def _tesseract_data(image: np.ndarray, config: str) -> dict:
             image, lang=lang, config=config, output_type=pytesseract.Output.DICT
         )
     except pytesseract.pytesseract.TesseractNotFoundError as exc:
-        raise UnreadableImage(
+        raise OcrEngineUnavailable(
             "Tesseract OCR is missing. Install it and add its installation folder to PATH."
         ) from exc
     except pytesseract.TesseractError as exc:
-        raise UnreadableImage(f"Tesseract OCR failed: {exc}") from exc
+        raise OcrEngineUnavailable(f"Tesseract OCR failed: {exc}") from exc
 
 
 def _read_lines_from_image(image: np.ndarray, psm: int = 6) -> list[OcrLine]:
@@ -592,7 +600,41 @@ def _merge_unique_lines(primary: list[OcrLine], extra: list[OcrLine]) -> list[Oc
 
 
 def extract_ocr_result(data: bytes, allow_empty: bool = False) -> OcrResult:
-    """Extract structured OCR lines using adaptive preprocessing and selective passes."""
+    """Extract structured OCR lines using adaptive preprocessing and selective passes.
+
+    If Tesseract is missing or crashes and `allow_empty` is True (an AI provider or Cloud Vision
+    is configured), return an empty result so the caller can hand the original image to them.
+    """
+    try:
+        return _extract_with_tesseract(data, allow_empty)
+    except OcrEngineUnavailable as exc:
+        if not allow_empty:
+            raise UnreadableImage(
+                f"{exc} No AI provider is configured to take over either: "
+                "set NVIDIA_API_KEY (or GEMINI_API_KEY) in the server environment, or install Tesseract."
+            ) from exc
+        logger.warning("Local OCR unavailable (%s). Falling back to AI / Cloud Vision.", exc)
+        return _image_only_result(data)
+
+
+def _image_only_result(data: bytes) -> OcrResult:
+    """Basic image checks without Tesseract: no text lines, so the caller uses AI / Cloud Vision."""
+    pil_img = load_image(data)
+    bgr = _pil_to_bgr(pil_img)
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    has_visual_content = float(np.std(gray)) >= 2.5
+    return OcrResult(
+        lines=[],
+        mean_confidence=0.0,
+        best_variant="tesseract_unavailable",
+        ocr_calls=0,
+        has_visual_content=has_visual_content,
+        image_size=pil_img.size,
+        quality_warnings=assess_image_quality(bgr) if has_visual_content else [],
+    )
+
+
+def _extract_with_tesseract(data: bytes, allow_empty: bool = False) -> OcrResult:
     _check_tesseract()
     pil_img = load_image(data)
     orig_size = pil_img.size
