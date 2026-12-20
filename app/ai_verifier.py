@@ -9,6 +9,7 @@ import io
 import json
 import logging
 import re
+import time
 
 import httpx
 from PIL import Image, ImageOps
@@ -23,6 +24,7 @@ from .parser import (
     normalise_part,
 )
 
+RETRYABLE_STATUS = {500, 502, 503, 504}
 logger = logging.getLogger("sparelink.ai")
 
 _DISCOVERED_GEMINI_MODEL: str | None = None
@@ -90,15 +92,40 @@ def _resolve_gemini_model(settings: dict) -> str:
 
 
 def prepare_image_for_api(
-    image_bytes: bytes, max_side: int = 1600, quality: int = 86
+    image_bytes: bytes, max_side: int = 1600, quality: int = 86, max_b64_bytes: int | None = None
 ) -> tuple[str, str]:
-    with Image.open(io.BytesIO(image_bytes)) as img:
-        img = ImageOps.exif_transpose(img).convert("RGB")
-        if max(img.size) > max_side:
-            img.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+    """Resize/compress a photo for a vision API and return (base64, mime).
+
+    With `max_b64_bytes`, keep shrinking (quality first, then size, then grayscale) until the base64 text
+    fits. Providers such as NVIDIA's hosted endpoints can reject large inline images.
+    """
+    with Image.open(io.BytesIO(image_bytes)) as src:
+        base = ImageOps.exif_transpose(src).convert("RGB")
+
+    def encode(side: int, q: int, gray: bool = False) -> str:
+        img = base.copy()
+        if max(img.size) > side:
+            img.thumbnail((side, side), Image.Resampling.LANCZOS)
+        if gray:
+            img = ImageOps.grayscale(img)
         buf = io.BytesIO()
-        img.save(buf, format="JPEG", quality=quality, optimize=True)
-    return base64.b64encode(buf.getvalue()).decode("ascii"), "image/jpeg"
+        img.save(buf, format="JPEG", quality=q, optimize=True)
+        return base64.b64encode(buf.getvalue()).decode("ascii")
+
+    encoded = encode(max_side, quality)
+    if not max_b64_bytes or len(encoded) <= max_b64_bytes:
+        return encoded, "image/jpeg"
+
+    sides = [s for s in (1600, 1400, 1200, 1024, 900, 800, 700, 600, 500) if s <= max_side] or [max_side]
+    for side in sides:
+        # keep resolution (it matters for handwriting) and give up JPEG quality first, then colour
+        for q, gray in ((80, False), (68, False), (58, False), (68, True), (52, True)):
+            encoded = encode(side, q, gray)
+            if len(encoded) <= max_b64_bytes:
+                logger.info("Image shrunk for the AI request: side<=%d quality=%d gray=%s (%d KB)", side, q, gray, len(encoded) // 1024)
+                return encoded, "image/jpeg"
+    logger.warning("Image still %d KB after shrinking (limit %d KB); sending anyway", len(encoded) // 1024, max_b64_bytes // 1024)
+    return encoded, "image/jpeg"
 
 
 def _crop_region_for_api(image_bytes: bytes, bbox: list[int]) -> tuple[str, str] | None:
@@ -333,8 +360,46 @@ def _call_nvidia(
         "Authorization": f"Bearer {settings['api_key']}",
         "Content-Type": "application/json",
     }
+    # NVIDIA's free endpoints sometimes answer 5xx (503 = busy/unavailable). Retry briefly, then try the backup model.
+    models = [settings["model"]]
+    backup = settings.get("nvidia_fallback_model") or ""
+    if backup and backup != settings["model"]:
+        models.append(backup)
+
     with httpx.Client(timeout=settings["timeout"]) as client:
-        resp = client.post(url, json=payload, headers=headers)
+        for index, model_name in enumerate(models):
+            payload["model"] = model_name
+            attempts = 3 if index == 0 else 2
+            for attempt in range(attempts):
+                resp = client.post(url, json=payload, headers=headers)
+                if resp.status_code not in RETRYABLE_STATUS:
+                    break
+                logger.warning(
+                    "NVIDIA returned HTTP %s for model %s (attempt %d/%d)",
+                    resp.status_code, model_name, attempt + 1, attempts,
+                )
+                if attempt < attempts - 1:
+                    time.sleep(1.5 * (attempt + 1))
+            if resp.status_code not in RETRYABLE_STATUS:
+                if index > 0:
+                    logger.warning("Used backup NVIDIA model %s", model_name)
+                break
+        if resp.status_code in RETRYABLE_STATUS:
+            return {
+                "status": "error",
+                "classification": "uncertain",
+                "document_type": "unknown",
+                "detected_languages": [],
+                "reading_direction": "ltr",
+                "confidence": None,
+                "reason": (
+                    f"NVIDIA's AI service is temporarily unavailable (HTTP {resp.status_code}). "
+                    "Please try again in a minute."
+                ),
+                "matches_ocr": True,
+                "suggested_corrections": {"name": None, "brand": None, "part_number_issue": None},
+                "items": [],
+            }
         if resp.status_code in (401, 403):
             return {
                 "status": "auth_error",
@@ -392,8 +457,12 @@ def _call_nvidia(
             "NVIDIA model returned no answer text (finish_reason=%s). If thinking is on, it ran out of "
             "tokens while reasoning: set NVIDIA_THINKING=false." % body["choices"][0].get("finish_reason")
         )
-    parsed = _parse_ai_json(text)
-    parsed["model"] = settings["model"]
+    try:
+        parsed = _parse_ai_json(text)
+    except (ValueError, KeyError, TypeError, AttributeError):
+        logger.warning("Could not parse NVIDIA reply as the expected JSON. Start of reply: %r", text[:400])
+        raise
+    parsed["model"] = payload["model"]
     return parsed
 
 
@@ -516,6 +585,34 @@ def _reverify_ambiguous_crop(settings: dict, image_bytes: bytes, entry: dict) ->
     return None
 
 
+def _describe_ai_error(exc: Exception, timeout: float) -> str:
+    """Plain-language reason for an AI failure, with the HTTP status and the provider's own message."""
+    if isinstance(exc, httpx.HTTPStatusError):
+        code = exc.response.status_code
+        body = (exc.response.text or "").strip().replace("\n", " ")[:200]
+        hints = {
+            402: "The AI account is out of credits or needs billing.",
+            404: "Model or URL not found. Check NVIDIA_MODEL and NVIDIA_BASE_URL.",
+            405: "Wrong URL. NVIDIA_BASE_URL should end with /v1.",
+            408: "The AI took too long to respond.",
+            413: "The image is too large for the AI.",
+            415: "The AI does not accept this image type.",
+            424: "The model failed to load. Try again or use another model.",
+        }
+        hint = hints.get(code, "")
+        return f"AI service returned HTTP {code}. {hint} {('Details: ' + body) if body else ''}".strip()
+    if isinstance(exc, httpx.TimeoutException):
+        return (
+            f"The AI did not answer within {int(timeout)} seconds ({type(exc).__name__}). "
+            "Raise AI_TIMEOUT_SECONDS or use a faster model."
+        )
+    if isinstance(exc, httpx.ConnectError):
+        return "Could not connect to the AI service. Check NVIDIA_BASE_URL and the server's internet access."
+    if isinstance(exc, httpx.HTTPError):
+        return f"Network error talking to the AI service ({type(exc).__name__})."
+    return f"The AI replied in a format that could not be read ({type(exc).__name__}: {str(exc)[:150]})."
+
+
 def verify_with_ai(
     image_bytes: bytes,
     ocr_lines: list[str],
@@ -557,7 +654,10 @@ def verify_with_ai(
     detail = "high" if is_dense_or_messy else "low"
 
     try:
-        b64_img, mime = prepare_image_for_api(image_bytes, max_side=max_side, quality=quality)
+        limit_kb = settings.get("nvidia_max_image_kb", 0) if settings["provider"] == "nvidia" else 0
+        b64_img, mime = prepare_image_for_api(
+            image_bytes, max_side=max_side, quality=quality, max_b64_bytes=limit_kb * 1024 or None
+        )
         prompt = _build_prompt(ocr_lines, parsed_items)
         if settings["provider"] == "gemini":
             result = _call_gemini(settings, prompt, b64_img, mime, max_tokens=max_tokens)
@@ -589,7 +689,8 @@ def verify_with_ai(
         ValueError,
         json.JSONDecodeError,
     ) as exc:
-        logger.warning("AI verification failed gracefully (%s): %s", type(exc).__name__, exc)
+        reason = _describe_ai_error(exc, settings["timeout"])
+        logger.warning("AI verification failed gracefully (%s): %s | %s", type(exc).__name__, exc, reason)
         return {
             "status": "error",
             "classification": "uncertain",
@@ -597,7 +698,7 @@ def verify_with_ai(
             "detected_languages": [],
             "reading_direction": "ltr",
             "confidence": None,
-            "reason": f"AI verification unavailable ({type(exc).__name__}).",
+            "reason": reason,
             "matches_ocr": True,
             "suggested_corrections": {"name": None, "brand": None, "part_number_issue": None},
             "items": [],
