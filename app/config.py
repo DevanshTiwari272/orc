@@ -66,6 +66,9 @@ def get_ai_settings() -> dict:
     nvidia_key = os.getenv("NVIDIA_API_KEY", "").strip()
     nvidia_base_url = os.getenv("NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1").strip().rstrip("/")
     nvidia_model = os.getenv("NVIDIA_MODEL", "").strip()
+    # Reasoning models (e.g. nvidia/nemotron-3.5-super-vl-120b-a12b) think before answering.
+    # Off by default: extracting parts from a photo is faster and cheaper without it.
+    nvidia_thinking = _parse_bool(os.getenv("NVIDIA_THINKING", "false"), default=False)
 
     gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
     gemini_model = (os.getenv("GEMINI_MODEL") or os.getenv("AI_MODEL") or "gemini-2.5-flash").strip()
@@ -117,6 +120,7 @@ def get_ai_settings() -> dict:
         "model_explicit": model_explicit,
         "api_url": api_url,
         "timeout": timeout,
+        "nvidia_thinking": nvidia_thinking,
     }
 
 

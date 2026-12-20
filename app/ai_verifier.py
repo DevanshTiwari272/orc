@@ -183,10 +183,27 @@ def _clean_bbox(val) -> list[int] | None:
         return None
 
 
-def _parse_ai_json(raw_text: str) -> dict:
-    cleaned = raw_text.strip()
+def _extract_json_text(raw_text: str) -> str:
+    """Pull the JSON object out of a model reply.
+
+    Reasoning models may put a <think>...</think> block, a code fence, or a sentence around the JSON.
+    """
+    cleaned = re.sub(r"<think>.*?</think>", "", raw_text or "", flags=re.S | re.I).strip()
+    cleaned = re.sub(r"^.*?</think>", "", cleaned, flags=re.S | re.I).strip()  # reply that starts mid-thought
     if cleaned.startswith("```"):
         cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.I | re.S).strip()
+    try:
+        json.loads(cleaned)
+        return cleaned
+    except ValueError:
+        start, end = cleaned.find("{"), cleaned.rfind("}")
+        if start != -1 and end > start:
+            return cleaned[start:end + 1]
+        return cleaned
+
+
+def _parse_ai_json(raw_text: str) -> dict:
+    cleaned = _extract_json_text(raw_text)
     data = json.loads(cleaned)
     classification = str(data.get("classification", "uncertain")).strip().lower()
     if classification not in {"spare_part", "unrelated", "uncertain"}:
@@ -295,10 +312,15 @@ def _call_nvidia(
         }
 
     url = settings["api_url"]
+    thinking = bool(settings.get("nvidia_thinking"))
     payload = {
         "model": settings["model"],
-        "temperature": 0.1,
-        "max_tokens": max_tokens,
+        # Nemotron 3.5 Super VL is a reasoning model. Thinking off: short, direct JSON at low temperature.
+        # Thinking on: NVIDIA's recommended sampling, and room for the reasoning tokens before the answer.
+        "temperature": 1.0 if thinking else 0.1,
+        "top_p": 0.95,
+        "max_tokens": max(max_tokens, 8192) if thinking else max_tokens,
+        "chat_template_kwargs": {"enable_thinking": thinking},
         "messages": [{
             "role": "user",
             "content": [
@@ -361,7 +383,15 @@ def _call_nvidia(
         resp.raise_for_status()
         body = resp.json()
 
-    text = body["choices"][0]["message"]["content"]
+    message = body["choices"][0]["message"]
+    text = message.get("content")
+    if isinstance(text, list):  # some servers return content parts
+        text = "".join(part.get("text", "") for part in text if isinstance(part, dict))
+    if not text or not text.strip():
+        raise ValueError(
+            "NVIDIA model returned no answer text (finish_reason=%s). If thinking is on, it ran out of "
+            "tokens while reasoning: set NVIDIA_THINKING=false." % body["choices"][0].get("finish_reason")
+        )
     parsed = _parse_ai_json(text)
     parsed["model"] = settings["model"]
     return parsed
